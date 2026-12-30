@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Callable
-from datetime import datetime as dt
+from datetime import datetime as dt, timedelta as td
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -24,7 +25,7 @@ from ramses_rf.systems.schedule import Schedule, full_schedule_to_fragments
 from ramses_rf.typing import SwitchPointZon, WeeklySchedule
 from ramses_tx import I_, RP, W_, Code, Packet
 from ramses_tx.dtos import CommandDTO
-from ramses_tx.exceptions import ProtocolSendFailed, ProtocolTimeoutError
+from ramses_tx.exceptions import ProtocolSendFailed
 
 CTL = "01:145038"
 HGI = "18:000730"
@@ -156,6 +157,12 @@ def _tcs(ctl: FakeController) -> Evohome:
     return tcs
 
 
+def _expire(tcs: Evohome) -> None:
+    """Make the last answer of the controller older than 3 minutes."""
+    assert tcs._msg_0006 is not None
+    tcs._msg_0006.dtm -= td(minutes=3)
+
+
 def _versions(sent: list[str]) -> list[str]:
     return [f for f in sent if f" {Code._0006} " in f]
 
@@ -194,14 +201,40 @@ async def test_version_packets_of_a_zone_are_valid(
     assert "expecting no index" not in caplog.text
 
 
-async def test_zone_without_a_trv_uses_the_trv_of_another_zone(
-    ctl: FakeController,
+@pytest.mark.parametrize("force_io", [False, True])
+async def test_zone_without_a_trv_is_not_read(
+    ctl: FakeController, force_io: bool
 ) -> None:
-    """Any TRV bound to the controller can ask about any zone."""
-    schedule = await _tcs(ctl).get_htg_zone("02").get_schedule()
+    """Nothing is sent, not even as the TRV of another zone."""
+    zone = _tcs(ctl).get_htg_zone("02")
 
-    assert _setpoint(schedule) == 18.0
+    with pytest.raises(exc.ScheduleError, match="no TRV"):
+        await zone.get_schedule(force_io=force_io)
+
+    assert ctl.take() == []
+
+
+async def test_write_to_a_zone_without_a_trv(ctl: FakeController) -> None:
+    """The new version is asked as the TRV of another zone."""
+    zone = _tcs(ctl).get_htg_zone("02")
+
+    assert _setpoint(await zone.set_schedule(_week(20.0))) == 20.0
     assert _versions(ctl.take()) == [f"{TRV_0} RQ 0006 02"]
+
+
+async def test_refresh_skips_a_zone_without_a_trv(ctl: FakeController) -> None:
+    """The other zones are still read."""
+    tcs = _tcs(ctl)
+    read = []
+    for zone in tcs.zones:
+        zone.get_schedule = AsyncMock(  # type: ignore[method-assign]
+            side_effect=lambda idx=zone.index, **_: read.append(idx)
+        )
+
+    tcs._refresh_schedules()
+    await asyncio.sleep(0)
+
+    assert read == ["00", "01"]
 
 
 async def test_trv_without_an_answer_is_not_used_again(
@@ -209,9 +242,11 @@ async def test_trv_without_an_answer_is_not_used_again(
 ) -> None:
     """E.g. it is in the schema, but is no longer bound."""
     ctl.answers_to = (TRV_0,)
-    zone = _tcs(ctl).get_htg_zone("01")
+    tcs = _tcs(ctl)
+    zone = tcs.get_htg_zone("01")
     await zone.get_schedule()
     ctl.take()
+    _expire(tcs)
 
     schedule = await zone.get_schedule()
 
@@ -235,41 +270,42 @@ async def test_every_source_is_tried_again_in_the_end(
     assert _versions(ctl.take()) == [f"{TRV_1} RQ 0006 01"]
 
 
-async def test_controller_that_only_answers_the_gateway(
+async def test_gateway_is_never_asked_for_the_version(
     ctl: FakeController,
 ) -> None:
-    """Once that is known, it is no longer asked as a TRV."""
+    """The version is only asked as a TRV, never as the gateway."""
     ctl.answers_to = ("18:",)
     tcs = _tcs(ctl)
-    assert _setpoint(await tcs.get_htg_zone("00").get_schedule()) == 18.0
-    assert _versions(ctl.take())[-1] == f"{HGI} RQ 0006 00"
 
-    for idx in ("01", "02"):
+    for idx in ("00", "01"):
         schedule = await tcs.get_htg_zone(idx).get_schedule()
         assert _setpoint(schedule) == 18.0
-    assert _versions(ctl.take()) == [f"{HGI} RQ 0006 00"] * 2
 
-    # the version is for all zones, and is used for 3 minutes
-    await tcs.get_htg_zone("01").get_schedule()
+    assert not [v for v in _versions(ctl.take()) if v.startswith(HGI)]
+
+
+async def test_dhw_without_any_trv_is_still_read(
+    ctl: FakeController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """There is no TRV to ask as, so it is read without a version."""
+    tcs = _tcs(ctl)
+    assert tcs.dhw is not None
+    monkeypatch.setattr(tcs, "zones", [tcs.get_htg_zone("02")])
+    fetch = AsyncMock()
+    monkeypatch.setattr(
+        tcs.dhw._schedule, "_fetch_schedule_without_version", fetch
+    )
+
+    await tcs.dhw.get_schedule()
+
+    fetch.assert_awaited_once()
     assert ctl.take() == []
 
 
-async def test_controller_without_trvs_is_asked_as_the_gateway(
-    ctl: FakeController, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """This is as it was before."""
-    ctl.answers_to = ("18:",)
-    tcs = _tcs(ctl)
-    monkeypatch.setattr(tcs, "zones", [tcs.get_htg_zone("02")])
-
-    await tcs.get_htg_zone("02").get_schedule()
-
-    assert _versions(ctl.take()) == [f"{HGI} RQ 0006 00"]
-
-
 async def test_change_by_someone_else_is_noticed(ctl: FakeController) -> None:
-    """Only the zone with a new version is fetched again, and at once."""
-    zones = [_tcs(ctl).get_htg_zone(idx) for idx in ("00", "01")]
+    """Only the zone with a new version is fetched again."""
+    tcs = _tcs(ctl)
+    zones = [tcs.get_htg_zone(idx) for idx in ("00", "01")]
     for zone in zones:
         await zone.get_schedule()
     ctl.change("01", 21.0)
@@ -284,6 +320,34 @@ async def test_change_by_someone_else_is_noticed(ctl: FakeController) -> None:
     assert any(" 0404 " in f for f in sent)
 
 
+async def test_answer_is_used_for_3_minutes(ctl: FakeController) -> None:
+    """A change is noticed once the last answer is too old."""
+    tcs = _tcs(ctl)
+    zone = tcs.get_htg_zone("01")
+    await zone.get_schedule()
+    ctl.change("01", 21.0)
+    ctl.take()
+
+    assert _setpoint(await zone.get_schedule()) == 18.0
+    assert ctl.take() == []
+
+    _expire(tcs)
+    assert _setpoint(await zone.get_schedule()) == 21.0
+
+
+async def test_answer_is_not_used_for_another_zone(
+    ctl: FakeController,
+) -> None:
+    """The version is asked per zone."""
+    tcs = _tcs(ctl)
+    ctl.versions["01"] = 7
+    zones = [tcs.get_htg_zone(idx) for idx in ("00", "01")]
+
+    versions = [(await tcs._schedule_version(zone=z))[0] for z in zones]
+
+    assert versions == [1, 7]
+
+
 async def test_lower_version_is_a_change_too(ctl: FakeController) -> None:
     """E.g. the controller was reset."""
     ctl.versions["01"] = 9
@@ -292,6 +356,7 @@ async def test_lower_version_is_a_change_too(ctl: FakeController) -> None:
 
     ctl.versions["01"] = 0
     ctl.change("01", 21.0)
+    _expire(_tcs(ctl))
 
     assert _setpoint(await zone.get_schedule()) == 21.0
 
@@ -323,20 +388,15 @@ async def test_no_version_at_all_still_reads_the_schedule(
     assert _setpoint(await zone.get_schedule(force_io=force_io)) == 21.0
 
 
-async def test_dhw_is_not_mistaken_for_zone_00(ctl: FakeController) -> None:
-    """The DHW has no index of its own, so has no version of its own."""
+async def test_dhw_is_asked_as_a_trv_with_index_00(
+    ctl: FakeController,
+) -> None:
+    """The DHW has no zone index, so 00 is used."""
     tcs = _tcs(ctl)
-    await tcs.get_htg_zone("00").get_schedule()
-    ctl.take()
 
-    with pytest.raises(ProtocolTimeoutError):
-        await tcs._schedule_version(zone=tcs.dhw)
-    assert set(ctl.take()) == {f"{HGI} RQ 0006 00"}
+    await tcs._schedule_version(zone=tcs.dhw)
 
-    # that is known now, and the time is better spent on the schedule
-    with pytest.raises(ProtocolTimeoutError):
-        await tcs._schedule_version(zone=tcs.dhw)
-    assert ctl.take() == []
+    assert _versions(ctl.take()) == [f"{TRV_0} RQ 0006 00"]
 
 
 async def test_accepted_write_does_not_need_a_version(
