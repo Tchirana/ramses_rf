@@ -14,6 +14,7 @@ from ramses_rf.commands.core import Command as Intent_
 from ramses_rf.config import SZ_CLASS
 from ramses_rf.const import (
     DEV_TYPE_MAP,
+    HW,
     SYS_MODE_MAP,
     SZ_ACTUATORS,
     SZ_CHANGE_COUNTER,
@@ -22,6 +23,7 @@ from ramses_rf.const import (
     SZ_LANGUAGE,
     SZ_SENSOR,
     SZ_SYSTEM_MODE,
+    SZ_ZONE_INDEX,
     SZ_ZONES,
     DevType,
 )
@@ -30,6 +32,7 @@ from ramses_rf.devices import (
     Controller,
     Device,
     OtbGateway,
+    TrvActuator,
     UfhController,
 )
 from ramses_rf.entity import Entity, class_by_attr
@@ -56,6 +59,11 @@ from ramses_rf.topology import Parent
 from ramses_rf.typing import SchemaT
 from ramses_tx import DeviceIdT, Priority
 from ramses_tx.const import DEFAULT_MAX_ZONES
+from ramses_tx.exceptions import (
+    ProtocolError,
+    ProtocolSendFailed,
+    ProtocolTimeoutError,
+)
 from ramses_tx.typing import PayDictT
 
 from ..messages import Message
@@ -425,53 +433,122 @@ class ScheduleSync(SystemBase):  # 0006 (+/- 0404?)
         """Initialise schedule synchronisation."""
         super().__init__(*args, **kwargs)
 
-        self._msg_0006: Message | None = None
+        self._msg_0006: Message | None = None  # as answered to the HGI
+
+        # Some controllers only answer an RQ|0006 of a device that is
+        # bound to them: their replies, by zone, and who got no answer.
+        self._zone_msgs_0006: dict[str, Message] = {}
+        self._unanswered_0006: set[DeviceIdT | None] = set()
+
+    def _version_sources(
+        self, zone: DhwZone | Zone | None
+    ) -> list[TrvActuator | None]:
+        """Return who can ask for the version, the HGI (None) first."""
+        if self._msg_0006 is not None:  # this controller answers the HGI
+            return [None]
+
+        # A TRV of the zone itself, else one of another zone. Its reply is
+        # about one zone only, and there is no index for the DHW.
+        trvs: list[TrvActuator] = []
+        if zone and zone.index != HW:
+            others = [z for z in getattr(self, SZ_ZONES, []) if z is not zone]
+            trvs = [
+                device
+                for z in (zone, *others)
+                for device in (z.sensor, *getattr(z, SZ_ACTUATORS, []))
+                if isinstance(device, TrvActuator)
+            ]
+        sources = [
+            source
+            for source in (None, *dict.fromkeys(trvs))
+            if (source.id if source else None) not in self._unanswered_0006
+        ]
+        return sources[:2]  # there must be time left for the schedule
+
+    @staticmethod
+    def _is_recent(msg: Message) -> bool:
+        """Return True if the message is less than 3 minutes old."""
+        now = (
+            dt.now(UTC).astimezone(msg.dtm.tzinfo)
+            if msg.dtm.tzinfo is not None
+            else dt.now()
+        )
+        return msg.dtm > now - td(minutes=3)
 
     async def _schedule_version(
-        self, *, force_io: bool = False
+        self,
+        *,
+        force_io: bool = False,
+        zone: DhwZone | Zone | None = None,
     ) -> tuple[int, bool]:
-        """Return the global schedule version number and an I/O boolean.
+        """Return the schedule version number and an I/O boolean.
 
         If `force_io` is True, request the latest change counter from the
         TCS rather than rely upon a recent (cached) value. Cached values
         are only used if less than 3 minutes old.
 
+        Some controllers do not answer the HGI, but only a device that
+        is bound to them. If so, the request is sent as a TRV from the
+        schema: one of the zone, else one of another zone.
+
         :param force_io: Force a network request, defaults to False.
         :type force_io: bool, optional
+        :param zone: The zone (or DHW) the version is needed for.
+        :type zone: DhwZone | Zone | None
         :returns: A tuple containing the version number and an I/O flag.
         :rtype: tuple[int, bool]
+        :raises ProtocolTimeoutError: If the controller did not answer.
         """
         # RQ --- 30:185469 01:037519 --:------ 0006 001 00
         # RP --- 01:037519 30:185469 --:------ 0006 004 000500E6
 
-        if not force_io and self._msg_0006:
-            msg_dtm = self._msg_0006.dtm
-            now = (
-                dt.now(UTC).astimezone(msg_dtm.tzinfo)
-                if msg_dtm.tzinfo is not None
-                else dt.now()
-            )
-            if msg_dtm > now - td(minutes=3):
-                return (
-                    self._msg_0006.payload[SZ_CHANGE_COUNTER],
-                    False,
-                )  # global_ver, did_io
+        # and, for a controller that only answers a bound device:
+        # RQ --- 04:111111 01:145038 --:------ 0006 001 02
+        # RP --- 01:145038 04:111111 --:------ 0006 004 02050001
 
-        packet = await send_system_intent(
-            self, Action.GET_SCHEDULE_VERSION, data={}, wait_for_reply=True
+        zone_index = zone.index if zone and zone.index != HW else "00"
+
+        msg = self._msg_0006
+        if msg is None and zone and zone.index != HW:
+            msg = self._zone_msgs_0006.get(zone_index)
+        if not force_io and msg and self._is_recent(msg):
+            return msg.payload[SZ_CHANGE_COUNTER], False  # version, did_io
+
+        unanswered: list[DeviceIdT | None] = []
+
+        for source in self._version_sources(zone):
+            try:
+                packet = await send_system_intent(
+                    self,
+                    Action.GET_SCHEDULE_VERSION,
+                    data={SZ_ZONE_INDEX: zone_index} if source else {},
+                    wait_for_reply=True,
+                    source=source,
+                    timeout=None if self._msg_0006 else 1.0,  # per attempt
+                )
+            except ProtocolTimeoutError:
+                unanswered.append(source.id if source else None)
+                continue
+            except ProtocolSendFailed:  # e.g. the transport is inactive
+                raise
+            except ProtocolError:  # excluded by the device_id filter
+                if source is None:
+                    raise
+                unanswered.append(source.id)
+                continue
+
+            msg = Message._from_packet(packet)
+            if source:
+                self._zone_msgs_0006[zone_index] = msg
+            else:
+                self._msg_0006 = msg
+            self._unanswered_0006.update(unanswered)  # don't ask as these
+
+            return msg.payload[SZ_CHANGE_COUNTER], True  # version, did_io
+
+        raise ProtocolTimeoutError(
+            f"No reply to {Action.GET_SCHEDULE_VERSION.value}"
         )
-        if packet:
-            self._msg_0006 = Message._from_packet(packet)
-
-        if self._msg_0006 is None:
-            raise RuntimeError(
-                "No schedule version available after GET_SCHEDULE_VERSION"
-            )
-
-        return (
-            self._msg_0006.payload[SZ_CHANGE_COUNTER],
-            True,
-        )  # global_ver, did_io
 
     def _refresh_schedules(self) -> None:
         """Trigger a refresh of all zone and DHW schedules."""
